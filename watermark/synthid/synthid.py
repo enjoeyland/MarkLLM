@@ -49,8 +49,9 @@ class SynthIDConfig(BaseConfig):
         if self.watermark_mode not in ['distortionary', 'non-distortionary']:
             raise InvalidWatermarkModeError(self.watermark_mode)
         
-        self.top_k = getattr(self.transformers_config, 'top_k', -1)
-        self.temperature = getattr(self.transformers_config, 'temperature', 0.7)
+        # ``top_k`` and ``temperature`` can be given as parameters (they override the config file) and otherwise come from the transformers config, as before (-1 = the whole vocabulary, 0.7)
+        self.top_k = self.config_dict.get('top_k', getattr(self.transformers_config, 'top_k', -1))
+        self.temperature = self.config_dict.get('temperature', getattr(self.transformers_config, 'temperature', 0.7))
         
     @property
     def algorithm_name(self) -> str:
