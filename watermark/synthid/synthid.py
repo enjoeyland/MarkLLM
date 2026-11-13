@@ -272,6 +272,16 @@ class SynthIDLogitsProcessor(LogitsProcessor):
             device=self.device,
         )
 
+    def reset(self) -> None:
+        """Forget the state of the previous generation: the next call starts a new one.
+
+        The context and the history of seen contexts are made for ONE batch (their first dimension is its size),
+        so a processor that is used for several batches must be reset before each of them. Without it the second
+        batch starts from the context of the end of the first, and a batch of another size (the last one of a
+        dataset) fails in ``torch.cat``.
+        """
+        self.state = None
+
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         """Process logits to add watermark."""
         scores_processed = scores / self.config.temperature
