@@ -62,7 +62,9 @@ class SynthIDUtils:
 
     def __init__(self, config: SynthIDConfig, *args, **kwargs) -> None:
         self.config = config
-        self.rng = torch.Generator(device=self.config.device)
+        # A generator on the CPU: the numbers of a CUDA generator depend on the kind of GPU once many are drawn at a time (the grid of the kernel is capped by the number of multiprocessors; see the KGW utils).
+        # The table below has 65,536 numbers, which are the same on the cards tried; the CPU generator gives the same table on every machine.
+        self.rng = torch.Generator()
         self.rng.manual_seed(self.config.sampling_table_seed)
         
     def accumulate_hash(
@@ -269,8 +271,7 @@ class SynthIDLogitsProcessor(LogitsProcessor):
             high=2,
             size=(self.sampling_table_size,),
             generator=self.utils.rng,
-            device=self.device,
-        )
+        ).to(self.device)
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         """Process logits to add watermark."""

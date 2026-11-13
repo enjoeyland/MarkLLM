@@ -57,9 +57,13 @@ class KGWUtils:
                 config (KGWConfig): Configuration for the KGW algorithm.
         """
         self.config = config
-        self.rng = torch.Generator(device=self.config.device)
+        # The random numbers come from a generator on the CPU: the permutations of ``torch.randperm`` on a CUDA generator are NOT the same on every kind of GPU (an RTX 3090 and an A5000 give different
+        # green lists for the same seed), so a text made on one card was not detected on another (z near 0). The CPU generator gives the same lists on every machine and every device.
+        self.rng = torch.Generator()
         self.rng.manual_seed(self.config.hash_key)
-        self.prf = torch.randperm(self.config.vocab_size, device=self.config.device, generator=self.rng)
+        self.prf = torch.randperm(self.config.vocab_size, generator=self.rng)
+        self._greenlists = {}      # seed -> the green list (CPU, int32): it depends on the seed only, the same previous token comes again and again, and a permutation of the vocabulary on the CPU takes milliseconds
+        self.cache_size = 4096     # lists kept (about 128 KB each for a vocabulary of 128k): the oldest is dropped first
         self.f_scheme_map = {"time": self._f_time, "additive": self._f_additive, "skip": self._f_skip, "min": self._f_min}
         self.window_scheme_map = {"left": self._get_greenlist_ids_left, "self": self._get_greenlist_ids_self}
 
@@ -95,11 +99,16 @@ class KGWUtils:
     
     def _get_greenlist_ids_left(self, input_ids: torch.LongTensor) -> list[int]:
         """Get greenlist ids for the input_ids via leftHash scheme."""
-        self.rng.manual_seed((self.config.hash_key * self._f(input_ids)) % self.config.vocab_size)
-        greenlist_size = int(self.config.vocab_size * self.config.gamma)
-        vocab_permutation = torch.randperm(self.config.vocab_size, device=input_ids.device, generator=self.rng)
-        greenlist_ids = vocab_permutation[:greenlist_size]
-        return greenlist_ids
+        seed = (self.config.hash_key * self._f(input_ids)) % self.config.vocab_size
+        greenlist_ids = self._greenlists.get(seed)
+        if greenlist_ids is None:
+            self.rng.manual_seed(seed)
+            greenlist_size = int(self.config.vocab_size * self.config.gamma)
+            greenlist_ids = torch.randperm(self.config.vocab_size, generator=self.rng)[:greenlist_size].to(torch.int32)
+            if len(self._greenlists) >= self.cache_size:
+                self._greenlists.pop(next(iter(self._greenlists)))
+            self._greenlists[seed] = greenlist_ids
+        return greenlist_ids.to(input_ids.device).long()
     
     def _get_greenlist_ids_self(self, input_ids: torch.LongTensor) -> list[int]:
         """Get greenlist ids for the input_ids via selfHash scheme."""
@@ -109,7 +118,7 @@ class KGWUtils:
         for k in range(0, self.config.vocab_size):
             h_k = f_x * int(self.prf[k])
             self.rng.manual_seed(h_k % self.config.vocab_size)
-            vocab_permutation = torch.randperm(self.config.vocab_size, device=input_ids.device, generator=self.rng)
+            vocab_permutation = torch.randperm(self.config.vocab_size, generator=self.rng)
             temp_greenlist_ids = vocab_permutation[:greenlist_size]
             if k in temp_greenlist_ids:
                 greenlist_ids.append(k)
