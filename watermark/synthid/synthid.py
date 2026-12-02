@@ -284,16 +284,6 @@ class SynthIDLogitsProcessor(LogitsProcessor):
         """
         self.state = None
 
-    def reset(self) -> None:
-        """Forget the state of the previous generation: the next call starts a new one.
-
-        The context and the history of seen contexts are made for ONE batch (their first dimension is its size),
-        so a processor that is used for several batches must be reset before each of them. Without it the second
-        batch starts from the context of the end of the first, and a batch of another size (the last one of a
-        dataset) fails in ``torch.cat``.
-        """
-        self.state = None
-
     def reorder(self, idx: torch.Tensor) -> None:
         """Beam search: row i of the next call continues the old row ``idx[i]`` (HF keeps some beams, drops others and splits some in two between steps, and hands the new order to the KV cache only).
 
