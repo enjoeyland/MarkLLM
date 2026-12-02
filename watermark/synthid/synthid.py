@@ -284,6 +284,28 @@ class SynthIDLogitsProcessor(LogitsProcessor):
         """
         self.state = None
 
+    def reset(self) -> None:
+        """Forget the state of the previous generation: the next call starts a new one.
+
+        The context and the history of seen contexts are made for ONE batch (their first dimension is its size),
+        so a processor that is used for several batches must be reset before each of them. Without it the second
+        batch starts from the context of the end of the first, and a batch of another size (the last one of a
+        dataset) fails in ``torch.cat``.
+        """
+        self.state = None
+
+    def reorder(self, idx: torch.Tensor) -> None:
+        """Beam search: row i of the next call continues the old row ``idx[i]`` (HF keeps some beams, drops others and splits some in two between steps, and hands the new order to the KV cache only).
+
+        The context and the history of seen contexts belong to ONE row each, so they move with the rows; otherwise a row would take the g values of the context of another sentence, and a repeated context would be looked up
+        in the history of another sentence. Nothing to move before the first call (``state`` is None).
+        """
+        if self.state is None:
+            return
+        idx = idx.to(self.state["context"].device)
+        self.state["context"] = self.state["context"][idx]
+        self.state["context_history"] = self.state["context_history"][idx]
+
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         """Process logits to add watermark."""
         scores_processed = scores / self.config.temperature
