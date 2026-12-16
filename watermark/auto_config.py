@@ -48,7 +48,8 @@ CONFIG_MAPPING_NAMES = {
     "IE": "watermark.ie.IEConfig",
     "TextSeal": "watermark.textseal.TextSealConfig",
     "E2E": "watermark.e2e.E2EConfig",
-    "DEW": 'watermark.dew.DEWConfig'
+    "DEW": 'watermark.dew.DEWConfig',
+    "SSG": 'watermark.ssg.SSGConfig'
 }
 
 
