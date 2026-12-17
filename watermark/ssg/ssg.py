@@ -26,6 +26,8 @@
 #   (3) SSGLogitsProcessor passes each row its own logits; the original passed the whole batch [B, V], which
 #       get_greenlist_ids flattens, so its top-k ran over B*V and indexed past the vocabulary for B > 1
 #       (the authors' gen.py generates one prompt at a time). Batch 1 is unchanged.
+#   (4) detect_watermark takes the softmax for p_max and ws in float32. The authors' scripts load the model
+#       in float32; with a bfloat16 model, .numpy() of p_max raised. z does not use these probabilities.
 # ============================================
 
 import torch
@@ -403,7 +405,7 @@ class SSG(BaseWatermark):
             prompt_len=encoded_prompt.shape[0]
         # calculate entropy
         entropy_list,scores = self.utils.calculate_entropy(self.config.generation_model, encoded_text)
-        probs = torch.softmax(scores[0,prompt_len:,:], dim=-1)               # [seq_len, vocab_size]
+        probs = torch.softmax(scores[0,prompt_len:,:].float(), dim=-1)               # [seq_len, vocab_size]
         # Max prob per token
         p_max = probs.max(dim=-1).values.cpu().numpy()
         # compute z_score
