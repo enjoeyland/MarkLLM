@@ -28,6 +28,9 @@
 #       (the authors' gen.py generates one prompt at a time). Batch 1 is unchanged.
 #   (4) detect_watermark takes the softmax for p_max and ws in float32. The authors' scripts load the model
 #       in float32; with a bfloat16 model, .numpy() of p_max raised. z does not use these probabilities.
+#   (5) group_size (config/SSG.json: 2): the top-k tokens are grouped by group_size and one of each group is green, so the top tokens are green with
+#       probability 1/group_size; with gamma = 1/group_size the z's null holds there (gamma 0.25: groups of 4). group_size 2 is the authors' code
+#       exactly (same seed t1 + t2, same 0/1 draw, the same green id).
 # ============================================
 
 import torch
@@ -109,6 +112,9 @@ class SSGConfig(BaseConfig):
         self.prefix_length = self.config_dict['prefix_length']
         self.debug_mode = self.config_dict['debug_mode']
         self.topk=self.config_dict['topk']
+        self.group_size=self.config_dict['group_size']   # change (5): top tokens per group, one of each group green (the authors' pairs: 2)
+        if self.group_size < 2:
+            raise ValueError(f'group_size must be at least 2, got {self.group_size}')
         self.detection_method=self.config_dict['detection_method']
         self.detection_entropy_threshold=self.config_dict['detection_entropy_threshold']
     @property
@@ -164,9 +170,9 @@ class SSGUtils:
 
         # --- top-K sort only ---
         k = min(topk, v)
-        # make k even so we can pair perfectly; if odd, last one in top-K goes red
-        if k % 2 == 1:
-            k -= 1
+        g = self.config.group_size
+        # make k a multiple of the group size so the groups are full; the top tokens left over go to the tail (the authors' pairs: an odd k drops its last one)
+        k -= k % g
 
         top_vals, top_ids = stable_topk(scores, k)  # [k]
         vocab_ids = torch.arange(v, device=scores.device, dtype=torch.long)
@@ -176,15 +182,14 @@ class SSGUtils:
 
         green_ids = []
 
-        # --- pairwise keyed assignment on top-K ---
-        # (loop over k/2 pairs; K is small so loop is fine)
-        for i in range(0, k, 2):
-            t1 = int(top_ids[i].item())
-            t2 = int(top_ids[i + 1].item())
-            self._seed_rng(input_ids,t1,t2)
-            # draw 0/1; if 0 => smaller id goes green; if 1 => larger id goes green
-            choice = int(torch.randint(0, 2, (1,), device="cuda",generator=self.rng).item())
-            green_ids.append(min(t1, t2) if choice == 0 else max(t1, t2))
+        # --- groupwise keyed assignment on top-K ---
+        # (loop over k/g groups; K is small so loop is fine). For g = 2 this is the authors' pairwise code: the seed adds t1 + t2, the draw is 0/1 and
+        # 0 => the smaller id goes green, 1 => the larger one
+        for i in range(0, k, g):
+            group = sorted(int(t) for t in top_ids[i:i + g].tolist())
+            self._seed_rng(input_ids,sum(group),0)
+            choice = int(torch.randint(0, g, (1,), device="cuda",generator=self.rng).item())
+            green_ids.append(group[choice])
 
         # if K was odd originally, we dropped the last top token → red (do nothing)
 
@@ -207,7 +212,7 @@ class SSGUtils:
         # assert False
 
 
-        # If target_green > greens_so_far + tail_ids.numel(), we simply cap (shouldn't happen if gamma<=0.5)
+        # If target_green > greens_so_far + tail_ids.numel(), we simply cap (shouldn't happen if gamma <= 1/group_size)
 
         return green_ids
     
