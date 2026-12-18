@@ -272,6 +272,7 @@ class SynthIDLogitsProcessor(LogitsProcessor):
             high=2,
             size=(self.sampling_table_size,),
             generator=self.utils.rng,
+            device=self.utils.rng.device,   # the generator's device (CPU), named: not the default device
         ).to(self.device)
 
     def reset(self) -> None:
