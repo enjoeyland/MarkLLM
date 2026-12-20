@@ -53,7 +53,8 @@ WATERMARK_MAPPING_NAMES = {
     "SSG": 'watermark.ssg.SSG',
     "TextSealMeta": 'watermark.textseal_meta.TextSealMeta',
     "TextSeal2": 'watermark.textseal_meta.TextSeal2',
-    "TextGrain": 'watermark.textseal_meta.TextGrain'
+    "TextGrain": 'watermark.textseal_meta.TextGrain',
+    "WaterMod": 'watermark.watermod.WaterMod'
 }
 
 
