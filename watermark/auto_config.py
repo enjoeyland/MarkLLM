@@ -53,7 +53,8 @@ CONFIG_MAPPING_NAMES = {
     "SSG": 'watermark.ssg.SSGConfig',
     "TextSealMeta": 'watermark.textseal_meta.TextSealMetaConfig',
     "TextSeal2": 'watermark.textseal_meta.TextSeal2Config',
-    "TextGrain": 'watermark.textseal_meta.TextGrainConfig'
+    "TextGrain": 'watermark.textseal_meta.TextGrainConfig',
+    "WaterMod": 'watermark.watermod.WaterModConfig'
 }
 
 
