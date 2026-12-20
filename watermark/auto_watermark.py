@@ -50,7 +50,10 @@ WATERMARK_MAPPING_NAMES = {
     "TextSeal": "watermark.textseal.TextSeal",
     "E2E": "watermark.e2e.E2E",
     "DEW": 'watermark.dew.DEW',
-    "SSG": 'watermark.ssg.SSG'
+    "SSG": 'watermark.ssg.SSG',
+    "TextSealMeta": 'watermark.textseal_meta.TextSealMeta',
+    "TextSeal2": 'watermark.textseal_meta.TextSeal2',
+    "TextGrain": 'watermark.textseal_meta.TextGrain'
 }
 
 

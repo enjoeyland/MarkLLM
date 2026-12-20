@@ -1,0 +1,11 @@
+{
+    "algorithm_name": "TextSeal2",
+    "hash_key": 852774,
+    "ngram": 1,
+    "prf": "textseal",
+    "rho": 0.9,
+    "secret_key_b": -1,
+    "repeated_windows": "reuse",
+    "scoring_method": "v2",
+    "threshold": 0.001
+}

@@ -50,7 +50,10 @@ CONFIG_MAPPING_NAMES = {
     "TextSeal": "watermark.textseal.TextSealConfig",
     "E2E": "watermark.e2e.E2EConfig",
     "DEW": 'watermark.dew.DEWConfig',
-    "SSG": 'watermark.ssg.SSGConfig'
+    "SSG": 'watermark.ssg.SSGConfig',
+    "TextSealMeta": 'watermark.textseal_meta.TextSealMetaConfig',
+    "TextSeal2": 'watermark.textseal_meta.TextSeal2Config',
+    "TextGrain": 'watermark.textseal_meta.TextGrainConfig'
 }
 
 
