@@ -31,6 +31,11 @@
 #   (5) group_size (config/SSG.json: 2): the top-k tokens are grouped by group_size and one of each group is green, so the top tokens are green with
 #       probability 1/group_size; with gamma = 1/group_size the z's null holds there (gamma 0.25: groups of 4). group_size 2 is the authors' code
 #       exactly (same seed t1 + t2, same 0/1 draw, the same green id).
+#   (6) with a prompt, P is tokenized as the generation tokenized it (config add_special_tokens; None = True, the behaviour of (2)): a chat
+#       prompt already holds its BOS, and add_special_tokens=True gave Llama-3 a second one (Qwen has no BOS) (2026-12-21).
+#   (7) with a prompt and the generation's min_new_tokens (config min_new_tokens, stop_ids): the stop ids are -inf in the logits of the first
+#       min_new_tokens steps of G, as HF's MinNewTokensLengthLogitsProcessor made them before SSGLogitsProcessor, so the top-k are the
+#       generation's (2026-12-21). The entropy weights stay those of the model's own logits.
 # ============================================
 
 import torch
@@ -117,6 +122,9 @@ class SSGConfig(BaseConfig):
             raise ValueError(f'group_size must be at least 2, got {self.group_size}')
         self.detection_method=self.config_dict['detection_method']
         self.detection_entropy_threshold=self.config_dict['detection_entropy_threshold']
+        self.add_special_tokens = self.config_dict.get('add_special_tokens')   # change (6): how the generation tokenized the prompt (None: True)
+        self.min_new_tokens = self.config_dict.get('min_new_tokens') or 0     # change (7)
+        self.stop_ids = list(self.config_dict.get('stop_ids') or [])
     @property
     def algorithm_name(self) -> str:
         """Return the algorithm name."""
@@ -404,12 +412,24 @@ class SSG(BaseWatermark):
             encoded_text = tok(text, return_tensors="pt", add_special_tokens=True)["input_ids"][0].to(self.config.device)
             prompt_len=0
         else:
-            encoded_prompt = tok(prompt, return_tensors="pt", add_special_tokens=True)["input_ids"][0]
+            special = True if self.config.add_special_tokens is None else bool(self.config.add_special_tokens)   # change (6)
+            encoded_prompt = tok(prompt, return_tensors="pt", add_special_tokens=special)["input_ids"][0]
             encoded_gen = tok(text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
             encoded_text = torch.cat([encoded_prompt, encoded_gen]).to(self.config.device)
             prompt_len=encoded_prompt.shape[0]
+        return self.detect_ids(encoded_text, prompt_len if prompt is not None else None, return_dict)
+
+    def detect_ids(self, encoded_text: torch.LongTensor, prompt_len=None, return_dict: bool = True):
+        """The detection of ``detect_watermark`` on token ids: ``encoded_text`` = P + G with ``prompt_len`` = len(P), or BOS + G with ``prompt_len`` None."""
+        prompt = None if prompt_len is None else True
+        prompt_len = prompt_len or 0
+        encoded_text = encoded_text.to(self.config.device)
         # calculate entropy
         entropy_list,scores = self.utils.calculate_entropy(self.config.generation_model, encoded_text)
+        if prompt is not None and self.config.min_new_tokens and self.config.stop_ids:   # change (7): row prompt_len-1+j predicts token j of G
+            rows = slice(prompt_len - 1, prompt_len - 1 + self.config.min_new_tokens)
+            scores = scores.clone()
+            scores[0, rows, torch.tensor(self.config.stop_ids, device=scores.device)] = float("-inf")
         probs = torch.softmax(scores[0,prompt_len:,:].float(), dim=-1)               # [seq_len, vocab_size]
         # Max prob per token
         p_max = probs.max(dim=-1).values.cpu().numpy()
@@ -429,7 +449,7 @@ class SSG(BaseWatermark):
 
         # Return results based on the return_dict flag
         if return_dict:
-            return {"is_watermarked": is_watermarked, "score": z_score,'p_max':p_max,'ws':ws.tolist()}
+            return {"is_watermarked": is_watermarked, "score": z_score,'p_max':p_max,'ws':ws.tolist(), 'greenlist_ids': all_greenlist_ids}
         else:
             return (is_watermarked, z_score)
 
