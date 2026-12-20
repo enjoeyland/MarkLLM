@@ -1,0 +1,13 @@
+{
+    "algorithm_name": "TextGrain",
+    "hash_key": 852774,
+    "ngram": 1,
+    "prf": "textseal",
+    "textgrain_beta": 0.5,
+    "textgrain_blocks": 256,
+    "textgrain_columns": 256,
+    "textgrain_solver": "torch",
+    "repeated_windows": "reuse",
+    "scoring_method": "v2",
+    "threshold": 0.001
+}
