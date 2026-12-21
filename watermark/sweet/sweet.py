@@ -15,6 +15,15 @@
 # ==============================================
 # sweet.py
 # Description: Implementation of SWEET algorithm
+#
+# Change of the HMM_Watermarking fork (feat/sweet-prompt-entropy, 2026-12-21):
+#   (1) detect_watermark(text, prompt=None): with a prompt, the generation model reads the prompt (tokenized as the generation tokenized it:
+#       config add_special_tokens, None = True) and the text in one forward, so the entropy of every token of the text is the one the generation
+#       saw, and the green list of the first token is seeded by the last prompt token as in the generation; only the tokens of the text are
+#       scored. Without a prompt: the original detection (the text alone, its first prefix_length tokens not scored).
+#   (2) the green lists come from a generator on the CPU (as KGW and SynthID of this fork, fix/gpu-independent-green-lists): torch.randperm on a
+#       CUDA generator gives other permutations on other kinds of GPU, so a text made on one card would not be detected on another. A list is
+#       cached by its seed (the same previous token comes again and again).
 # ==============================================
 import torch
 from math import sqrt
@@ -39,6 +48,7 @@ class SWEETConfig(BaseConfig):
         self.z_threshold = self.config_dict['z_threshold']
         self.prefix_length = self.config_dict['prefix_length']
         self.entropy_threshold = self.config_dict['entropy_threshold']
+        self.add_special_tokens = self.config_dict.get('add_special_tokens')   # change (1): how the generation tokenized the prompt (None: True)
     
     @property
     def algorithm_name(self) -> str:
@@ -51,7 +61,9 @@ class SWEETUtils:
 
     def __init__(self, config: SWEETConfig, *args, **kwargs):
         self.config = config
-        self.rng = torch.Generator(device=self.config.device)
+        self.rng = torch.Generator()   # change (2): on the CPU, the same lists on every device
+        self._greenlists = {}          # seed -> the green list (CPU)
+        self.cache_size = 4096
 
     def _seed_rng(self, input_ids: torch.LongTensor) -> None:
         """Seed the random number generator with the last prefix_length tokens of the input_ids."""
@@ -63,12 +75,17 @@ class SWEETUtils:
         return
 
     def get_greenlist_ids(self, input_ids: torch.LongTensor) -> list[int]:
-        """Get greenlist ids for the input_ids."""
+        """Get greenlist ids for the input_ids (change (2): drawn on the CPU and cached by the seed, given on the device of input_ids)."""
         self._seed_rng(input_ids)
-        greenlist_size = int(self.config.vocab_size * self.config.gamma)
-        vocab_permutation = torch.randperm(self.config.vocab_size, device=input_ids.device, generator=self.rng)
-        greenlist_ids = vocab_permutation[:greenlist_size] 
-        return greenlist_ids
+        seed = self.rng.initial_seed()
+        greenlist_ids = self._greenlists.get(seed)
+        if greenlist_ids is None:
+            greenlist_size = int(self.config.vocab_size * self.config.gamma)
+            greenlist_ids = torch.randperm(self.config.vocab_size, generator=self.rng, device=self.rng.device)[:greenlist_size]
+            if len(self._greenlists) >= self.cache_size:
+                self._greenlists.pop(next(iter(self._greenlists)))
+            self._greenlists[seed] = greenlist_ids
+        return greenlist_ids.to(input_ids.device)
     
     def calculate_entropy(self, model, tokenized_text: torch.Tensor):
         """Calculate entropy for each token in the tokenized_text."""
@@ -88,10 +105,12 @@ class SWEETUtils:
         z = numer / denom
         return z
 
-    def score_sequence(self, input_ids: torch.Tensor, entropy_list: list[float]) -> tuple[float, list[int], list[int]]:
-        """Score the input_ids based on the greenlist and entropy."""
-        num_tokens_scored = (len(input_ids) - self.config.prefix_length - 
-                             len([e for e in entropy_list[self.config.prefix_length:] if e <= self.config.entropy_threshold]))
+    def score_sequence(self, input_ids: torch.Tensor, entropy_list: list[float], start: int = None) -> tuple[float, list[int], list[int]]:
+        """Score the input_ids based on the greenlist and entropy. ``start``: the first scored index (None: prefix_length, the original; change (1):
+        the length of the prompt in front of the text)."""
+        start = self.config.prefix_length if start is None else start
+        num_tokens_scored = (len(input_ids) - start -
+                             len([e for e in entropy_list[start:] if e <= self.config.entropy_threshold]))
         if num_tokens_scored < 1:
             raise ValueError(
                 (
@@ -99,10 +118,10 @@ class SWEETUtils:
                 )
             )
 
-        green_token_flags = [-1 for _ in range(self.config.prefix_length)]
-        weights = [-1 for _ in range(self.config.prefix_length)]
+        green_token_flags = [-1 for _ in range(start)]
+        weights = [-1 for _ in range(start)]
 
-        for idx in range(self.config.prefix_length, len(input_ids)):
+        for idx in range(start, len(input_ids)):
             curr_token = input_ids[idx]
             greenlist_ids = self.get_greenlist_ids(input_ids[:idx])
             if curr_token in greenlist_ids:
@@ -211,17 +230,23 @@ class SWEET(BaseWatermark):
         watermarked_text = self.config.generation_tokenizer.batch_decode(encoded_watermarked_text, skip_special_tokens=True)[0]
         return watermarked_text
 
-    def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
-        """Detect watermark in the text."""
+    def detect_watermark(self, text: str, return_dict: bool = True, *args, prompt: str = None, **kwargs):
+        """Detect watermark in the text. ``prompt``: the prompt the text was generated after (change (1)): read with it, as the generation did."""
 
         # encode text
         encoded_text = self.config.generation_tokenizer(text, return_tensors="pt", add_special_tokens=False)["input_ids"][0].to(self.config.device)
+        start = None
+        if prompt is not None:   # change (1): P + G in one forward, the tokens of G scored
+            special = True if self.config.add_special_tokens is None else bool(self.config.add_special_tokens)
+            encoded_prompt = self.config.generation_tokenizer(prompt, return_tensors="pt", add_special_tokens=special)["input_ids"][0].to(self.config.device)
+            start = len(encoded_prompt)
+            encoded_text = torch.cat([encoded_prompt, encoded_text])
 
         # calculate entropy
         entropy_list = self.utils.calculate_entropy(self.config.generation_model, encoded_text)
         
         # compute z_score
-        z_score, _, _ = self.utils.score_sequence(encoded_text, entropy_list)
+        z_score, _, _ = self.utils.score_sequence(encoded_text, entropy_list, start)
 
         # Determine if the z_score indicates a watermark
         is_watermarked = z_score > self.config.z_threshold
