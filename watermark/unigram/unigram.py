@@ -103,6 +103,11 @@ class UnigramUtils:
         z = numer / denom
         return z
 
+    def get_greenlist_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """The green token ids, the same at every position (Unigram's one fixed list): ``input_ids`` (the tokens before the position) is not read. Written so that a detection
+        that reads green lists the KGW way (``get_greenlist_ids(tokens before t)``, e.g. an entropy-weighted EWD reading of these texts) can read Unigram's list too."""
+        return torch.from_numpy(np.flatnonzero(self.mask))
+
     def score_sequence(self, input_ids: torch.Tensor) -> tuple:
         """Score the input_ids and return z_score and green_token_flags."""
         num_tokens_scored = len(input_ids)
