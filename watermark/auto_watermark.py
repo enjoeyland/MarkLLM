@@ -54,7 +54,8 @@ WATERMARK_MAPPING_NAMES = {
     "TextSealMeta": 'watermark.textseal_meta.TextSealMeta',
     "TextSeal2": 'watermark.textseal_meta.TextSeal2',
     "TextGrain": 'watermark.textseal_meta.TextGrain',
-    "WaterMod": 'watermark.watermod.WaterMod'
+    "WaterMod": 'watermark.watermod.WaterMod',
+    "NSWatermark": 'watermark.ns_watermark.NSWatermark'
 }
 
 

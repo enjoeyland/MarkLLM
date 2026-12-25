@@ -1,0 +1,9 @@
+{
+    "algorithm_name": "NSWatermark",
+    "gamma": 0.0001,
+    "z": 4,
+    "alpha": 1,
+    "num_beams": 1,
+    "max_new_tokens": 100,
+    "eos_ids": null
+}
