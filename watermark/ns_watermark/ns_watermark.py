@@ -5,18 +5,24 @@
 # ==================================================
 """NS-Watermark: the text is searched, not sampled. With the z-score of the green words (the green list of a step is seeded by the previous token, a fraction ``gamma``
 of the vocabulary), the generation is the most probable text whose z reaches ``z`` (eq. 4-5 of the paper). A table indexed by (number of words t, number of green
-words g) keeps ``num_beams`` hypotheses per cell; the authors' Alg. 2 keeps only the cells near the line of the needed green ratio, ``alpha`` cells on either side,
+words g) keeps ``beams_per_cell`` hypotheses per cell (the paper's k); the authors' Alg. 2 keeps only the cells near the line of the needed green ratio, ``alpha`` cells on either side,
 with the length estimated beforehand by a plain beam search without the watermark. Detection is the z of the green words of the generated tokens (the first token
 has no previous token in the generation and is not scored, as in the authors' ``compute_z_score(..., num_bos_tokens=0)``).
 
 Copied from the authors' ``NecessaryAndSufficientWatermark`` (the search) and ``util.generate_mask`` / ``util.compute_z_score`` (the green list and the z); the rule
 of a step is unchanged. Changes:
   (1) the end ids are a list: the authors compare a token with ``model.config.eos_token_id`` as one integer, and Llama-3.1's config has three
-      ([128001, 128008, 128009]); a hypothesis ends on any of ``eos_ids`` (default: the model config's ids);
+      ([128001, 128008, 128009]); a hypothesis ends on any of ``stop_ids`` (default: the model config's ids);
   (2) the search reads the model from ``transformers_config`` (the authors pass the model to ``generate``), one search per prompt: the authors' table holds a row per
       prompt but stops every row when row 0 can stop, and their prompts must have one length; here a padded batch is split into its prompts;
   (3)-(5) speed (NSWatermarkSearch): a KV cache shared by the hypotheses of a step, the hypotheses of all cells in one forward, the green list of a token computed once.
-      The table, the cells, the scores and the choices are the authors'; only the rounding of a cached batched forward differs from their full forward.
+      The table, the cells, the scores and the choices are the authors'; only the rounding of a cached batched forward differs from their full forward;
+  (6) a minimum length: in the first ``min_new_tokens`` tokens the end ids get -inf logits before the softmax (as HF's MinNewTokensLengthLogitsProcessor), in the search and in its
+      length estimate; with min_new_tokens = max_new_tokens (a fixed length) no text ends and the result is the best hypothesis of the last cell (the authors' own fallback).
+The green list has no key: it is seeded by the previous token only (the authors' design); ``hash_key`` is accepted and not used.
+In the HMM_Watermarking pipeline the generation's values come from its record (FROM_GENERATION): ``max_new_tokens``, ``min_new_tokens`` and ``stop_ids``. ``beams_per_cell`` (k) is this
+method's own parameter, not HF's ``num_beams`` (the hypotheses of the whole search; user decision 2026-12-26: a different name and not taken from the generation): with alpha 1 a step has 2-3
+cells, so 2-3 k hypotheses (counted in ``n_hypotheses``).
 The vocabulary size of the green list is the model config's ``vocab_size`` (as the authors), not the tokenizer's length.
 """
 from __future__ import annotations
@@ -33,19 +39,20 @@ from watermark.base import BaseConfig, BaseWatermark
 
 class NSWatermarkConfig(BaseConfig):
     """``gamma`` (the green fraction), ``z`` (the z threshold the search must reach, also the detection threshold), ``alpha`` (Alg. 2's width; ``inf`` = Alg. 1, no
-    length estimate), ``num_beams`` (k, hypotheses per cell), ``max_new_tokens`` (T_max), ``eos_ids`` (None = the model config's)."""
+    length estimate), ``beams_per_cell`` (k, the hypotheses kept per cell; the authors' ``num_beams``), ``max_new_tokens`` (T_max), ``min_new_tokens`` (0 = none), ``stop_ids`` (the end ids; None = the model config's)."""
 
     def initialize_parameters(self) -> None:
         d = self.config_dict
         self.gamma = d["gamma"]
         self.z = d["z"]
         self.alpha = math.inf if d["alpha"] is None else d["alpha"]
-        self.num_beams = d["num_beams"]
+        self.beams_per_cell = d["beams_per_cell"]
         self.max_new_tokens = d["max_new_tokens"]
-        eos = d.get("eos_ids")
-        if eos is None:
+        self.min_new_tokens = d.get("min_new_tokens") or 0
+        eos = d.get("stop_ids")
+        if eos is None and self.generation_model is not None:
             eos = self.generation_model.config.eos_token_id
-        self.eos_ids = list(eos) if isinstance(eos, (list, tuple)) else [eos]
+        self.stop_ids = [] if eos is None else (list(eos) if isinstance(eos, (list, tuple)) else [eos])
 
     @property
     def algorithm_name(self) -> str:
@@ -84,9 +91,18 @@ class NSWatermarkSearch:
     The scores are those of the authors (``log(mask * softmax)`` in the model's dtype plus the hypothesis score); a cached forward rounds differently from a full one,
     so a near tie between two candidates can be ordered differently (measured in the step-2 check). Change (1): ``eos_ids`` is a list."""
 
-    def __init__(self, gamma: float, z: float, eos_ids: List[int], utils: NSWatermarkUtils):
-        self.gamma, self.z, self.eos_ids, self.utils = gamma, z, list(eos_ids), utils
+    def __init__(self, gamma: float, z: float, eos_ids: List[int], utils: NSWatermarkUtils, min_new_tokens: int = 0):
+        self.gamma, self.z, self.eos_ids, self.utils, self.min_new_tokens = gamma, z, list(eos_ids), utils, int(min_new_tokens)
         self._green: Dict[int, torch.Tensor] = {}
+        self.n_hypotheses: List[int] = []   # the hypotheses read at each step (the rows of each forward after the first)
+
+    def _probs(self, logits, n: int):
+        """softmax of the last logits; while the token made is one of the first ``min_new_tokens`` (n, counted from 1), the end ids get -inf first (change 6)."""
+        logits = logits[:, -1, :]
+        if n <= self.min_new_tokens and self.eos_ids:
+            logits = logits.clone()
+            logits[:, self.eos_ids] = float("-inf")
+        return torch.softmax(logits, dim=-1)
 
     def _green_mask(self, token: int, device) -> torch.Tensor:
         if token not in self._green:
@@ -135,6 +151,8 @@ class NSWatermarkSearch:
             ref_length = max_length
         else:   # the length of the text, estimated by a plain beam search
             kw = {} if attention_mask is None else {"attention_mask": attention_mask}
+            if self.min_new_tokens:   # change (6): the estimate obeys the same minimum length
+                kw.update(min_new_tokens=self.min_new_tokens, eos_token_id=self.eos_ids)
             output_wo_watermark = model.generate(input_ids, max_new_tokens=max_length, num_beams=num_beams, length_penalty=0.0, **kw)
             ref_length = output_wo_watermark.shape[1] - input_ids.shape[1]
             if ref_length == 1:
@@ -145,7 +163,7 @@ class NSWatermarkSearch:
         cache = DynamicCache()
         mask = attention_mask
         out = model(input_ids, attention_mask=mask, past_key_values=cache, use_cache=True)
-        probs = torch.softmax(out.logits[:, -1, :], dim=-1)
+        probs = self._probs(out.logits, 1)
         self.hyps = [[]]                          # the hypotheses of the rows of the cache
         cells = {0: self._select(1, 0, [(0, (torch.log(probs) + 0.0)[0])])}   # t = 1: the first word, no green yet (the authors' t == 0)
         t = 1
@@ -164,7 +182,8 @@ class NSWatermarkSearch:
             if mask is not None:
                 mask = torch.cat([attention_mask.expand(len(active), -1), torch.ones(len(active), t, dtype=attention_mask.dtype, device=device)], dim=1)
             out = model(last, attention_mask=mask, past_key_values=cache, use_cache=True)
-            probs = torch.softmax(out.logits[:, -1, :], dim=-1)
+            probs = self._probs(out.logits, t + 1)
+            self.n_hypotheses.append(len(active))
             hyp_scores = torch.tensor([[scores[i]] for i in active], device=device)   # float32, as the authors' score table
             parts: Dict[int, list] = {}
             green_parts: Dict[int, list] = {}
@@ -221,17 +240,34 @@ class NSWatermark(BaseWatermark):
             self.config = algorithm_config
         else:
             raise TypeError("algorithm_config must be a path or a NSWatermarkConfig")
-        self.utils = NSWatermarkUtils(self.config.gamma, self.config.generation_model.config.vocab_size)
+        self.utils = NSWatermarkUtils(self.config.gamma, self.config.vocab_size)   # the width of the logits (the authors: the model config's vocab_size, the same number)
+        self.n_hypotheses: List[List[int]] = []   # of the last generate_ids call: per prompt, the hypotheses read at each step
 
     def generate_ids(self, input_ids: torch.LongTensor, attention_mask: torch.LongTensor | None = None) -> List[torch.LongTensor]:
-        """The generated ids of each prompt row (without the prompt; ends with an end id if the text ended)."""
-        out = []
+        """The generated ids of each prompt row (without the prompt; ends with an end id if the text ended). ``self.n_hypotheses`` keeps the hypotheses each step read, per prompt."""
+        out, self.n_hypotheses = [], []
         for b in range(input_ids.shape[0]):   # one search per prompt (the authors' batch stops every row when row 0 can stop)
             m = None if attention_mask is None else attention_mask[b:b + 1]
             ids = input_ids[b:b + 1] if m is None else input_ids[b:b + 1, m[0].bool()]   # the prompt without its padding
-            search = NSWatermarkSearch(self.config.gamma, self.config.z, self.config.eos_ids, self.utils)
-            out += search.generate(self.config.generation_model, ids, alpha=self.config.alpha, num_beams=self.config.num_beams, max_length=self.config.max_new_tokens)
+            search = NSWatermarkSearch(self.config.gamma, self.config.z, self.config.stop_ids, self.utils, self.config.min_new_tokens)
+            out += search.generate(self.config.generation_model, ids, alpha=self.config.alpha, num_beams=int(self.config.beams_per_cell), max_length=int(self.config.max_new_tokens))
+            self.n_hypotheses.append(search.n_hypotheses)
         return out
+
+    def custom_generate(self, model, input_ids, logits_processor=None, stopping_criteria=None, generation_config=None, synced_gpus=False, streamer=None, **model_kwargs):
+        """HF's custom decoding loop (``model.generate(..., custom_generate=wm.custom_generate)``; the fork's WatermarkGenerator passes it): HF has prepared ``input_ids`` (left padded) and
+        ``attention_mask``, and this search replaces HF's. Its settings are this object's (the pipeline gives it the generation's length and end ids, FROM_GENERATION); HF's processors and
+        stopping criteria are not used. Returns what HF returns with ``return_dict_in_generate``: ``sequences`` = the prompts and the texts, right padded with ``pad_token_id``."""
+        from transformers.generation.utils import GenerateDecoderOnlyOutput
+        gens = self.generate_ids(input_ids, model_kwargs.get("attention_mask"))
+        pad = generation_config.pad_token_id if generation_config is not None and generation_config.pad_token_id is not None else self.config.stop_ids[0]
+        new = torch.full((len(gens), max((len(g) for g in gens), default=0)), int(pad), dtype=torch.long, device=input_ids.device)
+        for i, g in enumerate(gens):   # a text that ended is followed by pad ids
+            new[i, :len(g)] = g.to(new.device)
+        sequences = torch.cat([input_ids, new], dim=1)
+        if generation_config is not None and not generation_config.return_dict_in_generate:
+            return sequences
+        return GenerateDecoderOnlyOutput(sequences=sequences)
 
     def generate_watermarked_text(self, prompt: str, *args, **kwargs) -> str:
         tok = self.config.generation_tokenizer

@@ -1,4 +1,4 @@
-"""WatermarkGenerator: the batched counterpart of `generate_watermarked_text`, for any watermark that has a `logits_processor`.
+"""WatermarkGenerator: the batched counterpart of `generate_watermarked_text`, for any watermark that has a `logits_processor` (or a `custom_generate`).
 
 Each algorithm's `generate_watermarked_text` takes one prompt and returns one text. This generator takes a list of prompts,
 generates them as ONE batch (left padding), and returns one `GeneratedText` per prompt. Splitting the data into batches is
@@ -12,6 +12,9 @@ added with hooks (`GenerationHook`), so one generator class serves every use:
 
 The generation itself is the same as `generate_watermarked_text`: `model.generate(**encoded_prompts,
 logits_processor=[watermark.logits_processor], **gen_kwargs)`, with `return_dict_in_generate=True` so hooks can read the output.
+A watermark that searches the text itself (NS-Watermark: a beam search over (words, green words), not a logits processor) has a
+`custom_generate` callable, HF's own way to replace the decoding loop (`model.generate(..., custom_generate=fn)`: HF prepares the inputs,
+then calls fn instead of its search); it is passed to `model.generate` and the rest is the same.
 
 Where a generation ends: a model can have several end tokens (Llama-3: 128001, 128008, 128009; gemma: 1, 50, 106; Qwen3.5: the model config says 248044 but its chat template ends a turn with the
 tokenizer's 248046). `stop_ids` is the union of the model's `generation_config.eos_token_id` (what HF `generate` stops at; without a generation_config.json HF makes it from config.json) and the tokenizer's
@@ -92,8 +95,9 @@ class WatermarkGenerator:
         prompts = list(prompts)
         tok = self.tokenizer
         processor = getattr(watermark, "logits_processor", None) if watermark is not None else None
-        if watermark is not None and processor is None:
-            raise NotImplementedError("%s has no logits_processor" % type(watermark).__name__)
+        search = getattr(watermark, "custom_generate", None) if watermark is not None else None
+        if watermark is not None and processor is None and search is None:
+            raise NotImplementedError("%s has no logits_processor and no custom_generate" % type(watermark).__name__)
         for h in self.hooks:
             processor = h.wrap_processor(processor)
             h.before_batch(watermark, prompts)
@@ -102,6 +106,8 @@ class WatermarkGenerator:
             kwargs.setdefault("eos_token_id", self.stop_ids)   # HF stops at every stop id, and the end of a text below is found with the same list
         for h in self.hooks:
             kwargs.update(h.hf_kwargs())
+        if search is not None:
+            kwargs["custom_generate"] = search   # HF calls it instead of its own decoding loop
         enc = self._encode(prompts)
         out = self.model.generate(**enc, logits_processor=LogitsProcessorList([processor]) if processor is not None else None,
                                   pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
